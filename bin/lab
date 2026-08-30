@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+# ============================================================
+# Home Lab stack manager
+#
+# Repository layout:
+#
+#   <lab-root>/
+#   ├── bin/
+#   │   ├── lab
+#   │   └── lab.d/
+#   ├── hosts/
+#   │   └── <hostname>/
+#   │       ├── <hostname>.conf
+#   │       └── overrides/
+#   ├── services/
+#   │   ├── .env                         # common env for all stacks
+#   │   ├── core/
+#   │   │   ├── .env                     # optional core-specific env
+#   │   │   └── docker-compose.core.yaml
+#   │   └── ...
+#   ├── config/
+#   ├── data/
+#   └── secrets/
+#
+# Compose file lookup, per stack (first match wins):
+#   docker-compose.<stack>.yaml
+#   compose.<stack>.yaml
+#   compose.yaml
+#   docker-compose.yaml
+#
+# Env behavior:
+#
+#   Every stack receives the common env first:
+#       services/.env
+#
+#   If the stack also has its own .env, it is layered on top:
+#       services/<stack>/.env
+#
+#   Stack-specific values override common values with the same name.
+#   A stack never reads another stack's .env file.
+#
+# Stack ordering:
+#
+#   Start/update: STACKS order
+#   Stop:         reverse STACKS order
+#
+# restart vs rebuild:
+#
+#   restart  -> `docker compose restart`  (fast, no recreation,
+#                does NOT pick up compose/env file changes)
+#   rebuild  -> `docker compose down` + `up -d` (slow, full
+#                recreation, DOES pick up compose/env changes)
+# ============================================================
+
+# ------------------------------------------------------------
+# Bootstrap configuration
+# ------------------------------------------------------------
+
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly LAB_DIR="$(dirname "$SCRIPT_DIR")"
+
+export LAB_DIR
+
+readonly HOST="$(hostname -s)"
+readonly HOST_DIR="$LAB_DIR/hosts/$HOST"
+readonly HOST_CONFIG="$HOST_DIR/${HOST}.conf"
+readonly SERVICES_DIR="$LAB_DIR/services"
+readonly COMMON_ENV_FILE="$SERVICES_DIR/.env"
+readonly LOCK_FILE="/tmp/lab.lock"
+readonly LAB_VERSION="0.1.0"
+
+# true  -> discover stacks automatically from Compose files
+# false -> use the STACKS array from the host configuration
+readonly LAB_DYNAMIC=false
+
+# ------------------------------------------------------------
+# Module loading
+# ------------------------------------------------------------
+
+source "$SCRIPT_DIR/lab.d/core/common.sh"
+source "$SCRIPT_DIR/lab.d/core/stacks.sh"
+source "$SCRIPT_DIR/lab.d/core/compose.sh"
+source "$SCRIPT_DIR/lab.d/core/containers.sh"
+
+source "$SCRIPT_DIR/lab.d/commands/init.sh"
+source "$SCRIPT_DIR/lab.d/commands/validate.sh"
+source "$SCRIPT_DIR/lab.d/commands/config.sh"
+source "$SCRIPT_DIR/lab.d/commands/version.sh"
+
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+# ------------------------------------------------------------
+# Usage
+# ------------------------------------------------------------
+
+usage() {
+	local cmd=${0##*/}
+
+	cat <<EOF_USAGE
+Usage:
+  $cmd help
+  $cmd -h | --help
+
+  $cmd init
+  $cmd validate
+  $cmd config <stack>
+  $cmd version
+
+  $cmd start
+  $cmd stop
+  $cmd restart           # docker compose restart (fast, no recreation)
+  $cmd rebuild           # docker compose down + up -d (picks up file changes)
+  $cmd update [--prune]  # --prune also removes unused images afterwards
+  $cmd prune [-v]        # -v also removes unused volumes (real data loss risk)
+
+  $cmd start <stack>
+  $cmd stop <stack>
+  $cmd restart <stack>
+  $cmd rebuild <stack>
+  $cmd update <stack> [--prune]
+
+  $cmd start -c <container>
+  $cmd stop -c <container>
+  $cmd restart -c <container>
+
+  $cmd status [stack]
+  $cmd logs -c <container> [-f]
+
+Examples:
+  $cmd init
+  $cmd validate
+  $cmd config stack-name
+  $cmd version
+  $cmd restart
+  $cmd restart stack-name
+  $cmd restart -c container-name
+  $cmd rebuild stack-name
+  $cmd update stack-name
+  $cmd update --prune
+  $cmd status stack-name
+  $cmd logs -c container-name -f
+EOF_USAGE
+}
+
+# ------------------------------------------------------------
+# Main CLI dispatcher
+# ------------------------------------------------------------
+
+main() {
+	if [[ $# -eq 0 ]]; then
+		usage
+		exit 1
+	fi
+
+	case "${1:-}" in
+	help | -h | --help | -help)
+		usage
+		exit 0
+		;;
+	esac
+
+	local action=$1
+	shift
+
+	# These commands intentionally work before host initialization.
+	case "$action" in
+	init)
+		[[ $# -eq 0 ]] || error "Usage: $0 init"
+		cmd_init
+		return
+		;;
+
+	version | -v | --version | -version)
+		[[ $# -eq 0 ]] || error "Usage: $0 version"
+		cmd_version
+		return
+		;;
+
+	validate)
+		[[ $# -eq 0 ]] || error "Usage: $0 validate"
+		cmd_validate || exit $?
+		return
+		;;
+	esac
+
+	# All remaining commands require an initialized host configuration.
+	load_host_config
+
+	case "$action" in
+	config)
+		check_dependencies
+		cmd_config "$@"
+		return
+		;;
+	start | stop | restart | rebuild | update | prune | status | logs)
+		;;
+	*)
+		usage
+		error "Unsupported action: $action"
+		;;
+	esac
+
+	check_dependencies
+
+	# --- logs: lab logs -c <container> [-f] ---
+	if [[ "$action" == "logs" ]]; then
+		[[ "${1:-}" == "-c" ]] ||
+			error "Usage: $0 logs -c <container> [-f]"
+
+		local container=${2:-}
+		[[ -n "$container" ]] ||
+			error "Usage: $0 logs -c <container> [-f]"
+
+		show_logs "$container" "${3:-}"
+		return
+	fi
+
+	# --- status: lab status [stack] ---
+	if [[ "$action" == "status" ]]; then
+		[[ $# -le 1 ]] ||
+			error "Usage: $0 status [stack]"
+
+		show_status "${1:-}"
+		return
+	fi
+
+  acquire_lock
+
+	# --- prune: global only ---
+	if [[ "$action" == "prune" ]]; then
+		local do_volumes=false
+		if [[ "${1:-}" == "-v" ]]; then
+			do_volumes=true
+			shift
+		fi
+
+		[[ $# -eq 0 ]] ||
+			error "'prune' does not accept a stack or container target"
+
+		prune_system
+
+		if [[ "$do_volumes" == "true" ]]; then
+			prune_volumes
+		fi
+		return
+	fi
+
+	# --- strip an optional trailing --prune flag (update only) ---
+	local do_prune=false
+	if [[ "$action" == "update" ]]; then
+		local -a filtered=()
+		local arg
+		for arg in "$@"; do
+			if [[ "$arg" == "--prune" ]]; then
+				do_prune=true
+			else
+				filtered+=("$arg")
+			fi
+		done
+		set -- "${filtered[@]}"
+	fi
+
+	warn_missing_stacks
+
+	# Container target:
+	#   lab restart -c container-name
+	if [[ "${1:-}" == "-c" ]]; then
+		[[ $# -eq 2 ]] ||
+			error "Usage: $0 $action -c <container>"
+
+		local container=$2
+
+		if [[ "$action" == "update" || "$action" == "rebuild" ]]; then
+			error "Container-level '$action' is not supported. Target the whole stack instead."
+		fi
+
+		run_container "$container" "$action"
+		return
+	fi
+
+	# Specific stack:
+	#   lab restart stack-name
+	if [[ $# -gt 0 ]]; then
+		[[ $# -eq 1 ]] || error "Too many arguments"
+
+		handle_stack_action "$action" "$1" "$do_prune"
+		return
+	fi
+
+	# All stacks:
+	#   lab restart
+	if ! handle_all_action "$action" "$do_prune"; then
+		exit 1
+	fi
+}
+
+main "$@"

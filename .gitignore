@@ -1,0 +1,31 @@
+# Secrets
+secrets/
+
+# Persistent application data
+data/
+
+# Persistent container configurations
+config/
+
+# Some container experiments
+services/experiments/
+
+# Environment files
+.env
+**/.env
+
+# Allow example/template environment files
+!.env.example
+!**/.env.example
+
+# Logs
+*.log
+
+# Temporary / backup files
+*.tmp
+*.bak
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
