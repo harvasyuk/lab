@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # ------------------------------------------------------------
 # lab init
 #
@@ -17,8 +18,8 @@ cmd_init() {
 
 	log "Initializing Lab for host: $HOST"
 
-  puid="${SUDO_UID:-$(id -u)}"
-  pgid="${SUDO_GID:-$(id -g)}"
+	puid="${SUDO_UID:-$(id -u)}"
+	pgid="${SUDO_GID:-$(id -g)}"
 
 	if command -v timedatectl >/dev/null 2>&1; then
 		timezone="$(timedatectl show -p Timezone --value 2>/dev/null || true)"

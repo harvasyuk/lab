@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # ------------------------------------------------------------
 # Stack paths
 # ------------------------------------------------------------
@@ -38,13 +39,34 @@ stack_override_file() {
 	printf '%s/hosts/%s/overrides/%s.yaml\n' "$LAB_DIR" "$HOST" "$1"
 }
 
+# A stack name is a single path segment; this keeps names like
+# "../x" from escaping services/.
+valid_stack_name() {
+	[[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+# True if the stack exists on disk (directory + Compose file).
 is_stack() {
 	local stack=$1
+	valid_stack_name "$stack" || return 1
+
 	local dir
 	dir=$(stack_dir "$stack")
 	local file
 	file=$(stack_file "$stack")
 	[[ -d "$dir" && -f "$file" ]]
+}
+
+# True if the stack is enabled for this host.
+is_configured_stack() {
+	local stack=$1
+	local s
+
+	while IFS= read -r s; do
+		[[ "$s" == "$stack" ]] && return 0
+	done < <(get_stacks)
+
+	return 1
 }
 
 # ------------------------------------------------------------
@@ -71,120 +93,14 @@ list_stacks() {
 }
 
 get_stacks() {
+	local stack
+
 	if [[ "$LAB_DYNAMIC" == "true" ]]; then
 		list_stacks
 	else
-		printf '%s\n' "${STACKS[@]}"
-	fi
-}
-
-warn_missing_stacks() {
-	local stack
-
-	while IFS= read -r stack; do
-		[[ -n "$stack" ]] || continue
-
-		if ! is_stack "$stack"; then
-			warn "stack '$stack' is listed but missing a compose file in $(stack_dir "$stack")"
-		fi
-	done < <(get_stacks)
-}
-
-# ------------------------------------------------------------
-# Stack actions
-# ------------------------------------------------------------
-
-run_stack() {
-	local stack=$1
-	shift
-
-	is_stack "$stack" ||
-		error "Stack '$stack' not found"
-
-	compose_for_stack "$stack" "$@"
-}
-
-run_stack_from_list() {
-	local stack=$1
-	local description=$2
-	shift 2
-
-	if ! is_stack "$stack"; then
-		warn "Skipping missing stack: $stack"
-		return 0
-	fi
-
-	log "$description stack: $stack"
-
-	if ! compose_for_stack "$stack" "$@"; then
-		warn "$description failed for stack: $stack; continuing."
-		return 1
-	fi
-}
-
-# Usage:
-#   run_all_stacks forward "Starting" up -d
-#   run_all_stacks reverse "Stopping" down
-#
-# A failed stack does not stop the loop. All remaining stacks are
-# attempted, then the function returns non-zero after printing a
-# summary of the failures.
-run_all_stacks() {
-	local order=$1
-	local description=$2
-	shift 2
-
-	local -a compose_args=("$@")
-	local -a stacks=()
-	local -a failed_stacks=()
-	local stack
-	local i
-
-	mapfile -t stacks < <(get_stacks)
-
-	case "$order" in
-	forward)
-		for stack in "${stacks[@]}"; do
-			if ! run_stack_from_list \
-				"$stack" \
-				"$description" \
-				"${compose_args[@]}"; then
-				failed_stacks+=("$stack")
-			fi
+		for stack in "${STACKS[@]}"; do
+			[[ -n "$stack" ]] && printf '%s\n' "$stack"
 		done
-		;;
-
-	reverse)
-		for ((i = ${#stacks[@]} - 1; i >= 0; i--)); do
-			stack=${stacks[$i]}
-
-			if ! run_stack_from_list \
-				"$stack" \
-				"$description" \
-				"${compose_args[@]}"; then
-				failed_stacks+=("$stack")
-			fi
-		done
-		;;
-
-	*)
-		error "Internal error: invalid stack order '$order'"
-		;;
-	esac
-
-	if ((${#failed_stacks[@]} > 0)); then
-		printf '%s%s failed for %d stack(s):%s\n' \
-			"$RED" \
-			"$description" \
-			"${#failed_stacks[@]}" \
-			"$RESET" >&2
-
-		for stack in "${failed_stacks[@]}"; do
-			printf '  - %s\n' "$stack" >&2
-		done
-
-		return 1
 	fi
-
 	return 0
 }

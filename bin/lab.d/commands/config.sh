@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # ------------------------------------------------------------
 # lab config
 #
@@ -6,12 +7,13 @@
 # ------------------------------------------------------------
 
 cmd_config() {
-	[[ $# -eq 1 ]] || error "Usage: $0 config <stack>"
+	[[ $# -eq 1 ]] || usage_error "Usage: lab config <stack>"
 
 	local stack=$1
 
 	is_stack "$stack" ||
-		error "Stack '$stack' not found"
+		usage_error "Stack '$stack' not found in $SERVICES_DIR"
 
-	compose_for_stack "$stack" config
+	compose_for_stack "$stack" config ||
+		die "$EXIT_CONFIG" "Compose configuration is invalid for stack: $stack"
 }

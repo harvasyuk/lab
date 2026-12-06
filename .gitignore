@@ -29,3 +29,5 @@ services/experiments/
 # OS metadata
 .DS_Store
 Thumbs.db
+# Lab lock file
+.lab.lock

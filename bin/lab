@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 
 set -Eeuo pipefail
 
@@ -44,50 +45,66 @@ set -Eeuo pipefail
 #
 # Stack ordering:
 #
-#   Start/update: STACKS order
-#   Stop:         reverse STACKS order
+#   start/update: STACKS order
+#   stop/down:    reverse STACKS order
 #
-# restart vs rebuild:
+# Output:
 #
-#   restart  -> `docker compose restart`  (fast, no recreation,
-#                does NOT pick up compose/env file changes)
-#   rebuild  -> `docker compose down` + `up -d` (slow, full
-#                recreation, DOES pick up compose/env changes)
+#   stdout carries only command output (status tables, config,
+#   logs). Progress messages, warnings and errors go to stderr.
+#
+# Exit codes: see EXIT_* in lab.d/core/common.sh.
 # ============================================================
 
 # ------------------------------------------------------------
 # Bootstrap configuration
 # ------------------------------------------------------------
 
-readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-readonly LAB_DIR="$(dirname "$SCRIPT_DIR")"
-
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+LAB_DIR="$(dirname "$SCRIPT_DIR")"
+readonly SCRIPT_DIR LAB_DIR
 export LAB_DIR
 
-readonly HOST="$(hostname -s)"
+# LAB_HOST overrides the detected short hostname, e.g. when the
+# hostname differs from the directory name under hosts/.
+HOST="${LAB_HOST:-$(hostname -s)}"
+readonly HOST
 readonly HOST_DIR="$LAB_DIR/hosts/$HOST"
 readonly HOST_CONFIG="$HOST_DIR/${HOST}.conf"
 readonly SERVICES_DIR="$LAB_DIR/services"
 readonly COMMON_ENV_FILE="$SERVICES_DIR/.env"
-readonly LOCK_FILE="/tmp/lab.lock"
-readonly LAB_VERSION="0.1.0"
+readonly LOCK_FILE="${LAB_LOCK_FILE:-$LAB_DIR/.lab.lock}"
+readonly LAB_VERSION="0.2.0"
 
 # true  -> discover stacks automatically from Compose files
 # false -> use the STACKS array from the host configuration
-readonly LAB_DYNAMIC=false
+# The host config may set LAB_DYNAMIC=true.
+LAB_DYNAMIC="${LAB_DYNAMIC:-false}"
+
+# Set by global flags (see parse_global_flags).
+ASSUME_YES=false
+NO_COLOR="${NO_COLOR:-}"
 
 # ------------------------------------------------------------
 # Module loading
 # ------------------------------------------------------------
 
+# shellcheck source=lab.d/core/common.sh
 source "$SCRIPT_DIR/lab.d/core/common.sh"
+# shellcheck source=lab.d/core/stacks.sh
 source "$SCRIPT_DIR/lab.d/core/stacks.sh"
+# shellcheck source=lab.d/core/compose.sh
 source "$SCRIPT_DIR/lab.d/core/compose.sh"
+# shellcheck source=lab.d/core/containers.sh
 source "$SCRIPT_DIR/lab.d/core/containers.sh"
 
+# shellcheck source=lab.d/commands/init.sh
 source "$SCRIPT_DIR/lab.d/commands/init.sh"
+# shellcheck source=lab.d/commands/validate.sh
 source "$SCRIPT_DIR/lab.d/commands/validate.sh"
+# shellcheck source=lab.d/commands/config.sh
 source "$SCRIPT_DIR/lab.d/commands/config.sh"
+# shellcheck source=lab.d/commands/version.sh
 source "$SCRIPT_DIR/lab.d/commands/version.sh"
 
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
@@ -101,48 +118,74 @@ usage() {
 
 	cat <<EOF_USAGE
 Usage:
-  $cmd help
-  $cmd -h | --help
+  $cmd [global options] <command> [arguments]
 
+Global options:
+  -y, --yes        Answer "yes" to confirmations (required when not on a terminal)
+  --no-color       Disable coloured output (also honours NO_COLOR)
+  -h, --help       Show this help
+
+Setup:
   $cmd init
   $cmd validate
   $cmd config <stack>
   $cmd version
 
-  $cmd start
-  $cmd stop
-  $cmd restart           # docker compose restart (fast, no recreation)
-  $cmd rebuild           # docker compose down + up -d (picks up file changes)
-  $cmd update [--prune]  # --prune also removes unused images afterwards
-  $cmd prune [-v]        # -v also removes unused volumes (real data loss risk)
+Stacks (no stack = all configured stacks):
+  $cmd start   [stack [service...]]   # up -d: creates, starts, applies file changes
+  $cmd stop    [stack [service...]]   # stop containers, keep them
+  $cmd restart [stack [service...]]   # restart in place, ignores file changes
+  $cmd down    [stack]                # stop and remove containers and networks
+  $cmd rebuild [stack]                # down + up -d (full recreation)
+  $cmd update  [stack [service...]] [--prune]
+                                      # pull images, then up -d
+  $cmd status  [stack]
+  $cmd logs    <stack> [service] [-f] [--tail N]
 
-  $cmd start <stack>
-  $cmd stop <stack>
-  $cmd restart <stack>
-  $cmd rebuild <stack>
-  $cmd update <stack> [--prune]
+  --wait  (start, rebuild, update) wait until services are running/healthy
 
-  $cmd start -c <container>
-  $cmd stop -c <container>
-  $cmd restart -c <container>
+Containers managed by lab:
+  $cmd start|stop|restart -c <container>
+  $cmd logs -c <container> [-f] [--tail N]
 
-  $cmd status [stack]
-  $cmd logs -c <container> [-f]
+Maintenance:
+  $cmd prune [--volumes]              # needs confirmation or --yes
+
+Exit codes:
+  0 success           1 failed            2 usage error
+  3 partial failure   4 lock busy         5 invalid configuration
+  6 confirmation required (re-run with --yes)
+  7 Docker or Compose unavailable
 
 Examples:
-  $cmd init
-  $cmd validate
-  $cmd config stack-name
-  $cmd version
-  $cmd restart
-  $cmd restart stack-name
-  $cmd restart -c container-name
-  $cmd rebuild stack-name
-  $cmd update stack-name
-  $cmd update --prune
-  $cmd status stack-name
-  $cmd logs -c container-name -f
+  $cmd start media
+  $cmd restart media radarr
+  $cmd update --prune --yes
+  $cmd logs media sonarr -f
 EOF_USAGE
+}
+
+# ------------------------------------------------------------
+# Global flags
+#
+# Global flags may appear anywhere on the command line. They are
+# removed from the argument list; everything else is kept in
+# REMAINING_ARGS in order.
+# ------------------------------------------------------------
+
+REMAINING_ARGS=()
+
+parse_global_flags() {
+	local arg
+	REMAINING_ARGS=()
+
+	for arg in "$@"; do
+		case "$arg" in
+		-y | --yes) ASSUME_YES=true ;;
+		--no-color) NO_COLOR=1 ;;
+		*) REMAINING_ARGS+=("$arg") ;;
+		esac
+	done
 }
 
 # ------------------------------------------------------------
@@ -150,151 +193,57 @@ EOF_USAGE
 # ------------------------------------------------------------
 
 main() {
-	if [[ $# -eq 0 ]]; then
-		usage
-		exit 1
-	fi
+	parse_global_flags "$@"
+	set -- "${REMAINING_ARGS[@]}"
+	setup_colors
 
-	case "${1:-}" in
-	help | -h | --help | -help)
-		usage
-		exit 0
-		;;
-	esac
+	if [[ $# -eq 0 ]]; then
+		usage >&2
+		exit "$EXIT_USAGE"
+	fi
 
 	local action=$1
 	shift
 
 	# These commands intentionally work before host initialization.
 	case "$action" in
+	help | -h | --help | -help)
+		usage
+		return 0
+		;;
 	init)
-		[[ $# -eq 0 ]] || error "Usage: $0 init"
+		[[ $# -eq 0 ]] || usage_error "Usage: lab init"
 		cmd_init
 		return
 		;;
-
 	version | -v | --version | -version)
-		[[ $# -eq 0 ]] || error "Usage: $0 version"
+		[[ $# -eq 0 ]] || usage_error "Usage: lab version"
 		cmd_version
 		return
 		;;
-
 	validate)
-		[[ $# -eq 0 ]] || error "Usage: $0 validate"
-		cmd_validate || exit $?
+		[[ $# -eq 0 ]] || usage_error "Usage: lab validate"
+		cmd_validate
 		return
+		;;
+	config | start | stop | restart | down | rebuild | update | prune | status | logs) ;;
+	*)
+		usage >&2
+		usage_error "Unsupported action: $action"
 		;;
 	esac
 
 	# All remaining commands require an initialized host configuration.
 	load_host_config
-
-	case "$action" in
-	config)
-		check_dependencies
-		cmd_config "$@"
-		return
-		;;
-	start | stop | restart | rebuild | update | prune | status | logs)
-		;;
-	*)
-		usage
-		error "Unsupported action: $action"
-		;;
-	esac
-
 	check_dependencies
 
-	# --- logs: lab logs -c <container> [-f] ---
-	if [[ "$action" == "logs" ]]; then
-		[[ "${1:-}" == "-c" ]] ||
-			error "Usage: $0 logs -c <container> [-f]"
-
-		local container=${2:-}
-		[[ -n "$container" ]] ||
-			error "Usage: $0 logs -c <container> [-f]"
-
-		show_logs "$container" "${3:-}"
-		return
-	fi
-
-	# --- status: lab status [stack] ---
-	if [[ "$action" == "status" ]]; then
-		[[ $# -le 1 ]] ||
-			error "Usage: $0 status [stack]"
-
-		show_status "${1:-}"
-		return
-	fi
-
-  acquire_lock
-
-	# --- prune: global only ---
-	if [[ "$action" == "prune" ]]; then
-		local do_volumes=false
-		if [[ "${1:-}" == "-v" ]]; then
-			do_volumes=true
-			shift
-		fi
-
-		[[ $# -eq 0 ]] ||
-			error "'prune' does not accept a stack or container target"
-
-		prune_system
-
-		if [[ "$do_volumes" == "true" ]]; then
-			prune_volumes
-		fi
-		return
-	fi
-
-	# --- strip an optional trailing --prune flag (update only) ---
-	local do_prune=false
-	if [[ "$action" == "update" ]]; then
-		local -a filtered=()
-		local arg
-		for arg in "$@"; do
-			if [[ "$arg" == "--prune" ]]; then
-				do_prune=true
-			else
-				filtered+=("$arg")
-			fi
-		done
-		set -- "${filtered[@]}"
-	fi
-
-	warn_missing_stacks
-
-	# Container target:
-	#   lab restart -c container-name
-	if [[ "${1:-}" == "-c" ]]; then
-		[[ $# -eq 2 ]] ||
-			error "Usage: $0 $action -c <container>"
-
-		local container=$2
-
-		if [[ "$action" == "update" || "$action" == "rebuild" ]]; then
-			error "Container-level '$action' is not supported. Target the whole stack instead."
-		fi
-
-		run_container "$container" "$action"
-		return
-	fi
-
-	# Specific stack:
-	#   lab restart stack-name
-	if [[ $# -gt 0 ]]; then
-		[[ $# -eq 1 ]] || error "Too many arguments"
-
-		handle_stack_action "$action" "$1" "$do_prune"
-		return
-	fi
-
-	# All stacks:
-	#   lab restart
-	if ! handle_all_action "$action" "$do_prune"; then
-		exit 1
-	fi
+	case "$action" in
+	config) cmd_config "$@" ;;
+	status) cmd_status "$@" ;;
+	logs) cmd_logs "$@" ;;
+	prune) cmd_prune "$@" ;;
+	*) cmd_stack_action "$action" "$@" ;;
+	esac
 }
 
 main "$@"

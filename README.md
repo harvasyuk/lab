@@ -53,7 +53,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## Requirements
 
-- Bash
+- Bash 4.4 or newer
 - Docker
 - Docker Compose plugin
 - `flock`
@@ -94,6 +94,42 @@ Once `lab` is on your `PATH`:
 lab init
 ```
 
+## Using Lab for your own setup
+
+This repository distributes the Lab tool only. Your own stacks and host configuration (`services/`, `hosts/`) belong in a repository of your own, normally private, that starts as a clone of this one. That is why `.gitignore` excludes secrets, data and `.env` files but leaves `services/` and `hosts/` trackable.
+
+Set it up once:
+
+```bash
+git clone https://github.com/harvasyuk/lab.git lab
+cd lab
+git remote rename origin upstream             # this repository: Lab updates
+git remote add origin <your-private-repo-url>  # your repository: your config
+lab init
+git add services hosts
+git commit -m "Add my stacks and hosts"
+git push -u origin master
+```
+
+On every other host, clone **your** repository and add `upstream` the same way:
+
+```bash
+git clone <your-private-repo-url> lab
+cd lab
+git remote add upstream https://github.com/harvasyuk/lab.git
+```
+
+To take a new Lab version, merge it into your repository on one machine, then pull on the hosts:
+
+```bash
+git pull upstream master   # brings in bin/, README.md, CHANGELOG.md changes
+git push                   # publish to your repository
+# on each host:
+git pull
+```
+
+Upstream changes only `bin/` and the documentation, and your repository adds `services/` and `hosts/`, so these merges do not conflict as long as you don't edit Lab's own files. `lab validate` warns when `services/` or `hosts/` are not committed, or have uncommitted changes.
+
 ## Lab root
 
 `bin/lab` determines the repository root relative to its own location:
@@ -123,9 +159,11 @@ hosts/<hostname>/<hostname>.conf
 Lab selects it automatically:
 
 ```bash
-HOST="$(hostname -s)"
+HOST="${LAB_HOST:-$(hostname -s)}"
 HOST_CONFIG="$LAB_DIR/hosts/$HOST/${HOST}.conf"
 ```
+
+Set `LAB_HOST` when a machine's hostname differs from its directory under `hosts/`.
 
 A host config defines the stacks enabled on that machine:
 
@@ -139,8 +177,12 @@ STACKS=(
 
 `STACKS` also defines ordering:
 
-- start/update: top to bottom;
-- stop: reverse order.
+- start/restart/update: top to bottom;
+- stop/down: reverse order.
+
+Only stacks listed in `STACKS` can be started, restarted, rebuilt or updated on that host, even though `services/` holds the stacks of every host. Stopping or removing an unlisted stack is allowed, which is how you retire one: remove it from `STACKS`, then `lab down <stack>`.
+
+To manage every stack found under `services/` instead of a fixed list, set `LAB_DYNAMIC=true` in the host config.
 
 Different hosts may use different stack lists while sharing the same repository.
 
@@ -167,10 +209,10 @@ Examples:
 lab start media
 lab stop utils
 lab restart core
-lab rebuild media
+lab down media
 ```
 
-When an all-stack operation encounters a failure, Lab records it, continues with the remaining stacks, and reports a summary at the end.
+When an all-stack operation encounters a failure, Lab records it, continues with the remaining stacks, reports a summary at the end and exits with code 3 (some stacks failed) or 1 (all failed).
 
 ## Host-specific overrides
 
@@ -299,31 +341,37 @@ lab version
 lab help
 ```
 
+Global options can appear anywhere on the command line:
+
+- `-y`, `--yes`: answer "yes" to confirmations. Required for `prune` and `update --prune` when Lab is not run from a terminal (cron, SSH commands, other programs); without it those commands exit with code 6 instead of silently skipping.
+- `--no-color`: no coloured output. Colour is also off when stderr is not a terminal or `NO_COLOR` is set.
+
 ### Stack operations
 
+Leave out the stack to act on every stack in `STACKS`.
+
 ```bash
-lab start
-lab start <stack>
-
-lab stop
-lab stop <stack>
-
-lab restart
-lab restart <stack>
-
-lab rebuild
-lab rebuild <stack>
-
-lab update
-lab update <stack>
-lab update --prune
-lab update <stack> --prune
-
-lab status
-lab status <stack>
+lab start   [stack [service...]] [--wait]
+lab stop    [stack [service...]]
+lab restart [stack [service...]]
+lab down    [stack]
+lab rebuild [stack] [--wait]
+lab update  [stack [service...]] [--prune] [--wait]
+lab status  [stack]
 ```
 
-Use `rebuild` after changes that require container recreation, such as Compose, environment, mount, or host-override changes. `--prune` additionally removes unused Docker images after the update completes.
+| Command | Compose | Notes |
+| --- | --- | --- |
+| `start` | `up -d --remove-orphans` | Creates and starts containers, recreates those whose Compose, env or override changed, and removes containers of services deleted from the Compose file. Running it twice changes nothing the second time. |
+| `stop` | `stop` | Stops containers and keeps them. |
+| `restart` | `restart` | Fast, no recreation, does **not** pick up file changes. |
+| `down` | `down --remove-orphans` | Stops and removes containers and networks. Volumes are kept. |
+| `rebuild` | `down`, then `up -d` | Full recreation. Rarely needed, since `start` already applies changes; use it for network changes or a stuck stack. |
+| `update` | `pull`, then `up -d` | With no stack, pulls **every** stack first and only then applies them, so a stack that provides DNS (such as Pi-hole) restarting can't break the remaining pulls. `--prune` removes all unused images afterwards. |
+
+`--wait` makes `start`, `rebuild` and `update` wait until services are running (and healthy, where they define a healthcheck), up to `LAB_WAIT_TIMEOUT` seconds (default 120). Don't use it for stacks with one-shot containers that exit on purpose.
+
+Service names are Compose service names, for example `lab restart media radarr`. `down` and `rebuild` work on whole stacks only.
 
 ### Container operations
 
@@ -333,27 +381,54 @@ lab stop -c <container>
 lab restart -c <container>
 ```
 
-`update` and `rebuild` are stack-level only and not available for individual containers.
+`-c` takes a Docker container name or ID and only accepts containers that belong to one of Lab's stacks. Prefer service targets (`lab restart <stack> <service>`), which go through Compose.
 
 ### Logs
 
 ```bash
-lab logs -c <container>
-lab logs -c <container> -f
+lab logs <stack> [service] [-f] [--tail N]
+lab logs -c <container> [-f] [--tail N]
 ```
+
+The default is the last 200 lines.
 
 ### Prune
 
 ```bash
 lab prune
-lab prune -v
+lab prune --volumes
 ```
 
-System-wide pruning removes stopped containers, unused networks, unused images, and unused build cache, and always requires explicit confirmation. Add `-v` to also remove unused volumes — this is a real data-loss risk for volumes belonging to stacks that are currently stopped, so use it deliberately.
+System-wide pruning removes stopped containers, unused networks, unused images, and unused build cache, and always requires confirmation (or `--yes`). Add `--volumes` (or `-v`) to also remove unused volumes — this is a real data-loss risk for volumes belonging to stacks that are currently stopped, so use it deliberately.
+
+### Output and exit codes
+
+Lab writes command output (status tables, `config`, logs) to stdout and its own progress messages, warnings and errors to stderr, so `lab config media > media.yaml` contains only the configuration.
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Failed |
+| 2 | Usage error (unknown command, stack or option) |
+| 3 | Partial failure: some stacks failed |
+| 4 | Another Lab operation holds the lock |
+| 5 | Invalid configuration |
+| 6 | Confirmation required: re-run with `--yes` |
+| 7 | Docker or Docker Compose unavailable |
+
+### Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LAB_HOST` | `hostname -s` | Which `hosts/<name>/` configuration to use |
+| `LAB_LOCK_FILE` | `<lab-root>/.lab.lock` | Lock that keeps two Lab operations from overlapping |
+| `LAB_LOCK_TIMEOUT` | `0` | Seconds to wait for a running operation instead of exiting with code 4 |
+| `LAB_WAIT_TIMEOUT` | `120` | Seconds `--wait` waits for services |
+| `NO_COLOR` | unset | Any value disables colour |
 
 ## Git workflow
 
-The repository is the source of truth for the Lab manager, Compose stacks, host stack lists, and host-specific overrides. Typical workflow:
+Your own repository (see [Using Lab for your own setup](#using-lab-for-your-own-setup)) is the source of truth for your Compose stacks, host stack lists, and host-specific overrides. Typical workflow:
 
 ```text
 edit
@@ -363,6 +438,8 @@ git commit
 git push
   ↓
 git pull on other hosts
+  ↓
+lab start (applies the changes)
 ```
 
 Lab does not wrap or automate Git operations.
